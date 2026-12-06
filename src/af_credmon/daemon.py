@@ -133,8 +133,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--min-remaining",
         type=float,
         default=600.0,
-        help="refuse credentials expiring sooner than this many seconds (default: 600, "
-        "twice HTCondor's default SEC_CREDENTIAL_REFRESH)",
+        help="renew a .use before it has less than this many seconds left, and never "
+        "write a credential with less (default: 600, twice HTCondor's default "
+        "SEC_CREDENTIAL_REFRESH)",
     )
     parser.add_argument(
         "--max-retry-delay",
@@ -164,7 +165,8 @@ async def _amain(args: argparse.Namespace) -> None:
     monitor = CredentialMonitor(
         args.cred_dir,
         prefix=args.prefix,
-        redeemer=Redeemer(args.broker_url, min_remaining=args.min_remaining),
+        redeemer=Redeemer(args.broker_url),
+        min_remaining=timedelta(seconds=args.min_remaining),
         max_retry_delay=timedelta(seconds=args.max_retry_delay),
     )
     daemon = Daemon(
