@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from af_credentials.proxy import ProxyNotAvailableError, ProxyRedeemError
@@ -30,6 +31,11 @@ log = logging.getLogger(__name__)
 # point HTCondor's own local credmon uses.
 _RENEW_REMAINING_FRACTION = 1 / 3
 
+# A .top that failed is sent to the broker again after this long, then after
+# twice as long per further failure (up to the monitor's max_retry_delay),
+# for as long as credd has not rewritten it.
+_FIRST_RETRY_DELAY = timedelta(seconds=60)
+
 
 @dataclass(frozen=True)
 class _Issued:
@@ -39,9 +45,12 @@ class _Issued:
 
 @dataclass(frozen=True)
 class _Failed:
-    """A ``.top`` that is not sent to the broker again until credd rewrites it."""
+    """A ``.top`` that is not sent to the broker again before *retry_at*, unless credd rewrites it."""
 
     top_mtime_ns: int | None
+    # None: only a rewritten .top is tried again.
+    retry_at: datetime | None
+    delay: timedelta
 
 
 @dataclass
@@ -57,15 +66,24 @@ class ScanReport:
 class CredentialMonitor:
     """Redeems top tokens into ``.use`` files and renews them before they expire.
 
-    What was issued is remembered in memory only: after a restart every
-    credential is redeemed once more, which costs one broker call per user
+    What was issued (and what failed) is remembered in memory only: after a
+    restart every credential is redeemed once more, which costs one broker call per user
     and kind and avoids writing any bookkeeping into credd's directory.
     """
 
-    def __init__(self, cred_dir: Path, *, prefix: str, redeemer: Redeemer) -> None:
+    def __init__(
+        self,
+        cred_dir: Path,
+        *,
+        prefix: str,
+        redeemer: Redeemer,
+        max_retry_delay: timedelta,
+    ) -> None:
+        """*max_retry_delay* caps the backoff between redeem attempts for an unchanged ``.top``."""
         self._cred_dir = cred_dir
         self._prefix = prefix
         self._redeemer = redeemer
+        self._max_retry_delay = max_retry_delay
         self._issued: dict[Path, _Issued] = {}
         self._failed: dict[Path, _Failed] = {}
 
@@ -103,10 +121,13 @@ class CredentialMonitor:
             return
         top_mtime_ns = _mtime_ns(top.top_path)
         failed = self._failed.get(top.use_path)
-        if failed is not None and failed.top_mtime_ns == top_mtime_ns:
+        if failed is not None and failed.top_mtime_ns != top_mtime_ns:
+            # credd rewrote the .top: what failed before may succeed now.
+            failed = None
+        if failed is not None and (failed.retry_at is None or now < failed.retry_at):
             report.failed += 1
+            self._remove_if_expired(top, now, report)
             return
-        self._failed.pop(top.use_path, None)
         try:
             token = read_top_token(top.top_path)
             top_expires_at = top_token_expiry(token)
@@ -121,7 +142,9 @@ class CredentialMonitor:
                 )
                 remove_use_file(top.use_path)
                 self._issued.pop(top.use_path, None)
-                self._failed[top.use_path] = _Failed(top_mtime_ns)
+                self._failed[top.use_path] = _Failed(
+                    top_mtime_ns, retry_at=None, delay=_FIRST_RETRY_DELAY
+                )
                 report.removed += 1
                 report.failed += 1
                 return
@@ -131,28 +154,33 @@ class CredentialMonitor:
             # The broker has nothing to serve: the identity is unlinked (or
             # its credential is too close to expiry to be useful). A stale
             # .use would only hand jobs a dead credential.
+            delay = self._back_off(top, top_mtime_ns, failed, now)
             log.warning(
-                "%s for %s not available, removing .use: %s", top.kind, top.user, exc
+                "%s for %s not available, removing .use (retrying in %s): %s",
+                top.kind,
+                top.user,
+                delay,
+                exc,
             )
             remove_use_file(top.use_path)
             self._issued.pop(top.use_path, None)
             report.removed += 1
         except (ProxyRedeemError, TopFileError, OSError) as exc:
-            # Broker outage, expired top token, unreadable file: keep any
-            # existing .use while it may still be valid, and retry next scan.
-            log.error("refreshing %s for %s failed: %s", top.kind, top.user, exc)  # noqa: TRY400
+            # Broker outage, a top token the broker refuses, unreadable file:
+            # keep any existing .use while it may still be valid, and retry
+            # after the backoff.
+            delay = self._back_off(top, top_mtime_ns, failed, now)
+            log.error(  # noqa: TRY400
+                "refreshing %s for %s failed (retrying in %s): %s",
+                top.kind,
+                top.user,
+                delay,
+                exc,
+            )
             report.failed += 1
-            issued = self._issued.get(top.use_path)
-            if issued is not None and issued.expires_at <= now:
-                # Its credential has expired, so it can only hand jobs a dead
-                # one. (After a restart nothing is known about an existing
-                # .use's expiry, so it is kept until a refresh succeeds or
-                # the broker answers 404.)
-                log.warning("removing expired %s for %s", top.kind, top.user)
-                remove_use_file(top.use_path)
-                self._issued.pop(top.use_path, None)
-                report.removed += 1
+            self._remove_if_expired(top, now, report)
         else:
+            self._failed.pop(top.use_path, None)
             self._issued[top.use_path] = _Issued(
                 redeemed_at=now, expires_at=cred.expires_at
             )
@@ -160,6 +188,37 @@ class CredentialMonitor:
                 "refreshed %s for %s (expires %s)", top.kind, top.user, cred.expires_at
             )
             report.refreshed += 1
+
+    def _back_off(
+        self,
+        top: TopCredential,
+        top_mtime_ns: int | None,
+        previous: _Failed | None,
+        now: datetime,
+    ) -> timedelta:
+        """Hold *top* back from the broker for the next retry delay, and return it."""
+        delay = min(
+            _FIRST_RETRY_DELAY if previous is None else previous.delay * 2,
+            self._max_retry_delay,
+        )
+        self._failed[top.use_path] = _Failed(
+            top_mtime_ns, retry_at=now + delay, delay=delay
+        )
+        return delay
+
+    def _remove_if_expired(
+        self, top: TopCredential, now: datetime, report: ScanReport
+    ) -> None:
+        issued = self._issued.get(top.use_path)
+        if issued is not None and issued.expires_at <= now:
+            # Its credential has expired, so it can only hand jobs a dead
+            # one. (After a restart nothing is known about an existing
+            # .use's expiry, so it is kept until a refresh succeeds or
+            # the broker answers 404.)
+            log.warning("removing expired %s for %s", top.kind, top.user)
+            remove_use_file(top.use_path)
+            self._issued.pop(top.use_path, None)
+            report.removed += 1
 
     def _remove_orphans(self, live: set[Path], report: ScanReport) -> None:
         """Delete our ``.use`` files whose ``.top`` credd has removed; other credmons' files are left alone."""

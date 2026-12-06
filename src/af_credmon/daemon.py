@@ -22,7 +22,7 @@ import logging
 import os
 import signal
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -136,6 +136,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="refuse credentials expiring sooner than this many seconds (default: 600, "
         "twice HTCondor's default SEC_CREDENTIAL_REFRESH)",
     )
+    parser.add_argument(
+        "--max-retry-delay",
+        type=float,
+        default=3600.0,
+        help="longest wait, in seconds, before sending an unchanged top token the broker "
+        "refused to it again (default: 3600); a rewritten top token is tried at once",
+    )
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument(
         "--log-file",
@@ -158,6 +165,7 @@ async def _amain(args: argparse.Namespace) -> None:
         args.cred_dir,
         prefix=args.prefix,
         redeemer=Redeemer(args.broker_url, min_remaining=args.min_remaining),
+        max_retry_delay=timedelta(seconds=args.max_retry_delay),
     )
     daemon = Daemon(
         args.cred_dir, monitor=monitor, mode=args.mode, interval=args.interval
