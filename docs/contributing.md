@@ -50,7 +50,7 @@ pixi run docs-serve      # build and serve docs locally
 - `tests/test_redeem.py`: `.use` content per kind, against a mocked broker
   (`httpx2.MockTransport`)
 - `tests/test_monitor.py`: renewal timing, 404 removal, failure isolation,
-  orphan cleanup
+  orphan cleanup, expired top tokens, retry backoff
 - `tests/test_daemon.py`: primary/alongside bookkeeping, SIGHUP wake, readiness,
   logging
 - `tests/test_cli_integration.py`: the installed `af-credmon` script as a
