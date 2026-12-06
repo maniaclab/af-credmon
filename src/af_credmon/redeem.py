@@ -36,15 +36,18 @@ class Redeemer:
         self,
         broker_url: str,
         *,
-        min_remaining: float,
         http_client: httpx2.AsyncClient | None = None,
     ) -> None:
-        """*min_remaining* (seconds) rejects a credential that would expire before HTCondor's next ``.use`` refresh reaches the job."""
+        """Redeem at *broker_url*; any lifetime is returned, since the monitor decides what is too short."""
         self._clients = {
             kind: ProxyClient(
                 broker_url,
                 kind=kind,
-                min_remaining=min_remaining,
+                # The monitor applies --min-remaining itself: refused here,
+                # a short credential would look like an unlinked identity
+                # (both are ProxyNotAvailableError) and cost jobs a .use that
+                # is still valid.
+                min_remaining=0,
                 http_client=http_client,
             )
             for kind in KINDS
@@ -54,8 +57,8 @@ class Redeemer:
         """Redeem *top_token* for a *kind* credential.
 
         Raises af-credentials' ``ProxyNotAvailableError`` when the broker has
-        nothing to serve (identity not linked, or too close to expiry) and
-        ``ProxyRedeemError`` for any other refusal (e.g. an expired top token).
+        nothing to serve (identity not linked) and ``ProxyRedeemError`` for
+        any other refusal (e.g. an expired top token).
         """
         client = self._clients.get(kind)
         if client is None:

@@ -132,7 +132,7 @@ claims every unclaimed `.top` file. Set an explicit list instead.
 | `--prefix`          | `af_`                                       | credd service-name prefix; must match the broker's `CREDMON_SERVICE_PREFIX`                  |
 | `--mode`            | `primary`                                   | `primary` or `alongside` (see above)                                                         |
 | `--interval`        | `60`                                        | seconds between scans                                                                        |
-| `--min-remaining`   | `600`                                       | refuse a credential expiring sooner than this (twice the default `SEC_CREDENTIAL_REFRESH`)   |
+| `--min-remaining`   | `600`                                       | renew a `.use` before it has less than this left; never write one with less                  |
 | `--max-retry-delay` | `3600`                                      | longest wait, in seconds, before an unchanged `.top` that failed is sent to the broker again |
 | `--log-file`        | stderr                                      | log destination; condor_master does not capture a daemon's stderr                            |
 | `--log-level`       | `INFO`                                      | Python logging level                                                                         |
@@ -143,8 +143,8 @@ For every `<creddir>/<user>/<prefix><kind>.top` (kinds `x509`, `krb5`,
 `servicex`):
 
 - **redeem** the top token when the `.use` file is missing, not yet issued since
-  startup, or in the last third of its lifetime, and write the `.use` atomically
-  (temp file, mode 0400, rename);
+  startup, in the last third of its lifetime, or within `--min-remaining` of its
+  expiry, and write the `.use` atomically (temp file, mode 0400, rename);
 - **remove** the `.use` when the broker answers 404 (the identity is no longer
   linked), and any `af_*.use` whose `.top` credd has deleted;
 - **remove** the `.use` without calling the broker when the top token's `exp`
@@ -152,7 +152,8 @@ For every `<creddir>/<user>/<prefix><kind>.top` (kinds `x509`, `krb5`,
   still verifies every token it is sent), and leave that credential alone until
   credd rewrites the `.top`;
 - **keep** the existing `.use` on any other failure (broker outage, a top token
-  the broker refuses) so running jobs never lose a still-valid credential --
+  the broker refuses, a renewed credential that expires within
+  `--min-remaining`) so running jobs never lose a still-valid credential --
   unless its credential has itself expired, in which case it is removed.
 
 After a failure, the same `.top` is sent to the broker again after 60 s, then
@@ -160,6 +161,12 @@ after twice as long per further failure, up to `--max-retry-delay`; each attempt
 logs one line, the scans in between none. A `.top` that credd has rewritten (a
 new mtime) is tried on the next scan, which credd's SIGHUP after every store
 starts at once.
+
+The broker renews a credential it holds before releasing it when less than 900 s
+of it is left, so the redeem made `--min-remaining` (600 s by default) before
+expiry gets a fresh credential. With `--min-remaining` at 900 or more, a renewal
+can come back too short; the existing `.use` is then kept, and the broker is
+asked again after the backoff.
 
 Files without the prefix belong to other credmons and are never touched. Nothing
 besides `.use` files (and, in primary mode, `pid` and `CREDMON_COMPLETE`) is

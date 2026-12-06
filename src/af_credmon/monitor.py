@@ -28,7 +28,8 @@ log = logging.getLogger(__name__)
 
 # Renew once less than this fraction of a credential's lifetime (measured
 # from when it was redeemed) remains -- the same "renew at 2/3 of lifetime"
-# point HTCondor's own local credmon uses.
+# point HTCondor's own local credmon uses -- or once less than the monitor's
+# min_remaining remains, whichever comes first.
 _RENEW_REMAINING_FRACTION = 1 / 3
 
 # A .top that failed is sent to the broker again after this long, then after
@@ -77,12 +78,20 @@ class CredentialMonitor:
         *,
         prefix: str,
         redeemer: Redeemer,
+        min_remaining: timedelta,
         max_retry_delay: timedelta,
     ) -> None:
-        """*max_retry_delay* caps the backoff between redeem attempts for an unchanged ``.top``."""
+        """Watch *cred_dir* for ``.top`` files whose service name starts with *prefix*.
+
+        *min_remaining* is the least lifetime a ``.use`` should hold: one is
+        renewed before it has less, and a renewal that comes back with less
+        is not written. *max_retry_delay* caps the backoff between redeem
+        attempts for an unchanged ``.top``.
+        """
         self._cred_dir = cred_dir
         self._prefix = prefix
         self._redeemer = redeemer
+        self._min_remaining = min_remaining
         self._max_retry_delay = max_retry_delay
         self._issued: dict[Path, _Issued] = {}
         self._failed: dict[Path, _Failed] = {}
@@ -111,7 +120,8 @@ class CredentialMonitor:
         if issued is None or not top.use_path.exists():
             return True
         lifetime = issued.expires_at - issued.redeemed_at
-        return issued.expires_at - now < lifetime * _RENEW_REMAINING_FRACTION
+        threshold = max(lifetime * _RENEW_REMAINING_FRACTION, self._min_remaining)
+        return issued.expires_at - now < threshold
 
     async def _sync(
         self, top: TopCredential, now: datetime, report: ScanReport
@@ -149,11 +159,31 @@ class CredentialMonitor:
                 report.failed += 1
                 return
             cred = await self._redeemer.redeem(top.kind, token)
+            if cred.expires_at - now < self._min_remaining:
+                # The broker had nothing fresher than this (it hands back the
+                # credential it holds until it can mint a new one): keep the
+                # .use jobs already have while it is valid, and ask again
+                # after the backoff, or once this credential has expired and
+                # a fresh one can be minted, whichever is sooner.
+                delay = self._back_off(
+                    top, top_mtime_ns, failed, now, not_after=cred.expires_at
+                )
+                log.warning(
+                    "renewed %s for %s expires %s, sooner than the %s minimum; "
+                    "keeping the existing .use (retrying in %s)",
+                    top.kind,
+                    top.user,
+                    cred.expires_at,
+                    self._min_remaining,
+                    delay,
+                )
+                report.failed += 1
+                self._remove_if_expired(top, now, report)
+                return
             write_use_file(top.use_path, cred.content)
         except ProxyNotAvailableError as exc:
-            # The broker has nothing to serve: the identity is unlinked (or
-            # its credential is too close to expiry to be useful). A stale
-            # .use would only hand jobs a dead credential.
+            # The broker has nothing to serve: the identity is unlinked. A
+            # stale .use would only hand jobs a dead credential.
             delay = self._back_off(top, top_mtime_ns, failed, now)
             log.warning(
                 "%s for %s not available, removing .use (retrying in %s): %s",
@@ -195,16 +225,21 @@ class CredentialMonitor:
         top_mtime_ns: int | None,
         previous: _Failed | None,
         now: datetime,
+        *,
+        not_after: datetime | None = None,
     ) -> timedelta:
-        """Hold *top* back from the broker for the next retry delay, and return it."""
+        """Hold *top* back from the broker for the next retry delay, but not past *not_after*, and return the wait."""
         delay = min(
             _FIRST_RETRY_DELAY if previous is None else previous.delay * 2,
             self._max_retry_delay,
         )
+        retry_at = now + delay
+        if not_after is not None:
+            retry_at = min(retry_at, not_after)
         self._failed[top.use_path] = _Failed(
-            top_mtime_ns, retry_at=now + delay, delay=delay
+            top_mtime_ns, retry_at=retry_at, delay=delay
         )
-        return delay
+        return retry_at - now
 
     def _remove_if_expired(
         self, top: TopCredential, now: datetime, report: ScanReport

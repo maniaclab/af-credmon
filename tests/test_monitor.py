@@ -27,6 +27,9 @@ class _FakeRedeemer:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
         self.lifetime = timedelta(hours=3)
+        # When set, every redeem returns a credential expiring then, as a
+        # broker that hands back the credential it already holds does.
+        self.expires_at: datetime | None = None
         self.errors: dict[str, Exception] = {}
         self.now = T0
 
@@ -35,7 +38,8 @@ class _FakeRedeemer:
         if top_token in self.errors:
             raise self.errors[top_token]
         content = f"{kind}:{top_token}:{len(self.calls)}".encode()
-        return RedeemedCredential(content, self.now + self.lifetime)
+        expires_at = self.expires_at or self.now + self.lifetime
+        return RedeemedCredential(content, expires_at)
 
 
 def _top(cred_dir: Path, user: str, kind: str, token: str) -> Path:
@@ -74,6 +78,7 @@ def _monitor(
         cred_dir,
         prefix="af_",
         redeemer=redeemer,  # type: ignore[arg-type]
+        min_remaining=timedelta(minutes=10),
         max_retry_delay=max_retry_delay,
     )
 
@@ -130,6 +135,102 @@ async def test_credential_is_renewed_in_its_last_third(
 
     assert report.refreshed == 1
     assert (tmp_path / "alice" / "af_krb5.use").read_bytes() != first
+
+
+async def test_credential_is_renewed_before_less_than_min_remaining_is_left(
+    tmp_path: Path, redeemer: _FakeRedeemer
+) -> None:
+    """A lifetime so short that its last third is under min_remaining (10
+    min here) is renewed once min_remaining is reached, not at the third."""
+    redeemer.lifetime = timedelta(minutes=20)
+    _top(tmp_path, "alice", "servicex", "tok-a")
+    monitor = _monitor(tmp_path, redeemer)
+    await monitor.scan_once(now=T0)
+
+    # 9.5 min left: under min_remaining, above a third of the lifetime (6.7 min).
+    redeemer.now = T0 + timedelta(minutes=10, seconds=30)
+    report = await monitor.scan_once(now=redeemer.now)
+
+    assert report.refreshed == 1
+
+
+async def test_renewal_shorter_than_min_remaining_keeps_the_existing_use_file(
+    tmp_path: Path, redeemer: _FakeRedeemer
+) -> None:
+    """A broker that hands back the credential it already holds, with 5 min
+    left, must not cost jobs the .use that holds that same, still valid,
+    credential (af-mcp-platform#631)."""
+    _top(tmp_path, "alice", "servicex", "tok-a")
+    monitor = _monitor(tmp_path, redeemer)
+    await monitor.scan_once(now=T0)
+    before = (tmp_path / "alice" / "af_servicex.use").read_bytes()
+
+    redeemer.expires_at = T0 + timedelta(hours=3)
+    redeemer.now = T0 + timedelta(hours=2, minutes=55)
+    report = await monitor.scan_once(now=redeemer.now)
+
+    assert report.failed == 1
+    assert report.removed == 0
+    assert (tmp_path / "alice" / "af_servicex.use").read_bytes() == before
+
+
+async def test_renewal_shorter_than_min_remaining_backs_off(
+    tmp_path: Path, redeemer: _FakeRedeemer
+) -> None:
+    _top(tmp_path, "alice", "servicex", "tok-a")
+    monitor = _monitor(tmp_path, redeemer)
+    await monitor.scan_once(now=T0)
+    redeemer.expires_at = T0 + timedelta(hours=3)
+
+    counts = await _scan_at(
+        monitor,
+        redeemer,
+        [timedelta(hours=2, minutes=55, seconds=s) for s in (0, 30, 60)],
+    )
+
+    assert counts == [2, 2, 3]
+
+
+async def test_short_renewal_is_retried_no_later_than_its_expiry(
+    tmp_path: Path, redeemer: _FakeRedeemer
+) -> None:
+    """The broker mints a fresh credential once the one it holds expires, so
+    the backoff never delays the next attempt past that expiry."""
+    _top(tmp_path, "alice", "servicex", "tok-a")
+    monitor = _monitor(tmp_path, redeemer)
+    await monitor.scan_once(now=T0)
+    redeemer.expires_at = T0 + timedelta(hours=3)
+    # Short renewals at 2:55, 2:56 and 2:58; the backoff alone would wait
+    # until 3:02 after the third.
+    await _scan_at(
+        monitor,
+        redeemer,
+        [timedelta(hours=2, minutes=m) for m in (55, 56, 58)],
+    )
+
+    redeemer.expires_at = None
+    redeemer.now = T0 + timedelta(hours=3)
+    report = await monitor.scan_once(now=redeemer.now)
+
+    assert report.refreshed == 1
+    assert (tmp_path / "alice" / "af_servicex.use").exists()
+
+
+async def test_kept_use_file_is_removed_once_its_credential_expires(
+    tmp_path: Path, redeemer: _FakeRedeemer
+) -> None:
+    _top(tmp_path, "alice", "servicex", "tok-a")
+    monitor = _monitor(tmp_path, redeemer)
+    await monitor.scan_once(now=T0)
+    redeemer.expires_at = T0 + timedelta(hours=3)
+    redeemer.now = T0 + timedelta(hours=2, minutes=55)
+    await monitor.scan_once(now=redeemer.now)
+
+    redeemer.now = T0 + timedelta(hours=3, minutes=1)
+    report = await monitor.scan_once(now=redeemer.now)
+
+    assert report.removed == 1
+    assert not (tmp_path / "alice" / "af_servicex.use").exists()
 
 
 async def test_missing_use_file_is_rewritten(

@@ -64,7 +64,6 @@ def _redeemer(
 
     return Redeemer(
         _BROKER,
-        min_remaining=600.0,
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
     )
 
@@ -96,6 +95,16 @@ async def test_servicex_use_content_is_access_token_json() -> None:
     cred = await _redeemer().redeem("servicex", "t")
 
     assert json.loads(cred.content) == {"access_token": "sx-access-token"}
+    assert cred.expires_at == _EXPIRES_DT
+
+
+async def test_credential_close_to_expiry_is_returned_not_refused() -> None:
+    """How much lifetime is enough is the monitor's decision: it keeps the
+    ``.use`` it has instead of removing it (af-mcp-platform#631)."""
+    body = {**_RESPONSES["servicex"], "remaining_seconds": 30}
+
+    cred = await _redeemer(body=body).redeem("servicex", "t")
+
     assert cred.expires_at == _EXPIRES_DT
 
 
