@@ -125,16 +125,17 @@ claims every unclaimed `.top` file. Set an explicit list instead.
 
 ## Options
 
-| Option            | Default                                     | Meaning                                                                                    |
-| ----------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `--broker-url`    | (required)                                  | AF MCP broker base URL                                                                     |
-| `--cred-dir`      | HTCondor's `SEC_CREDENTIAL_DIRECTORY_OAUTH` | credd's OAuth credential directory                                                         |
-| `--prefix`        | `af_`                                       | credd service-name prefix; must match the broker's `CREDMON_SERVICE_PREFIX`                |
-| `--mode`          | `primary`                                   | `primary` or `alongside` (see above)                                                       |
-| `--interval`      | `60`                                        | seconds between scans                                                                      |
-| `--min-remaining` | `600`                                       | refuse a credential expiring sooner than this (twice the default `SEC_CREDENTIAL_REFRESH`) |
-| `--log-file`      | stderr                                      | log destination; condor_master does not capture a daemon's stderr                          |
-| `--log-level`     | `INFO`                                      | Python logging level                                                                       |
+| Option              | Default                                     | Meaning                                                                                      |
+| ------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `--broker-url`      | (required)                                  | AF MCP broker base URL                                                                       |
+| `--cred-dir`        | HTCondor's `SEC_CREDENTIAL_DIRECTORY_OAUTH` | credd's OAuth credential directory                                                           |
+| `--prefix`          | `af_`                                       | credd service-name prefix; must match the broker's `CREDMON_SERVICE_PREFIX`                  |
+| `--mode`            | `primary`                                   | `primary` or `alongside` (see above)                                                         |
+| `--interval`        | `60`                                        | seconds between scans                                                                        |
+| `--min-remaining`   | `600`                                       | refuse a credential expiring sooner than this (twice the default `SEC_CREDENTIAL_REFRESH`)   |
+| `--max-retry-delay` | `3600`                                      | longest wait, in seconds, before an unchanged `.top` that failed is sent to the broker again |
+| `--log-file`        | stderr                                      | log destination; condor_master does not capture a daemon's stderr                            |
+| `--log-level`       | `INFO`                                      | Python logging level                                                                         |
 
 ## What a scan does
 
@@ -146,10 +147,19 @@ For every `<creddir>/<user>/<prefix><kind>.top` (kinds `x509`, `krb5`,
   (temp file, mode 0400, rename);
 - **remove** the `.use` when the broker answers 404 (the identity is no longer
   linked), and any `af_*.use` whose `.top` credd has deleted;
-- **keep** the existing `.use` on any other failure (broker outage, expired top
-  token) and retry on the next scan, so running jobs never lose a still-valid
-  credential -- unless its credential has itself expired, in which case it is
-  removed.
+- **remove** the `.use` without calling the broker when the top token's `exp`
+  claim has passed (read locally without verifying the signature; the broker
+  still verifies every token it is sent), and leave that credential alone until
+  credd rewrites the `.top`;
+- **keep** the existing `.use` on any other failure (broker outage, a top token
+  the broker refuses) so running jobs never lose a still-valid credential --
+  unless its credential has itself expired, in which case it is removed.
+
+After a failure, the same `.top` is sent to the broker again after 60 s, then
+after twice as long per further failure, up to `--max-retry-delay`; each attempt
+logs one line, the scans in between none. A `.top` that credd has rewritten (a
+new mtime) is tried on the next scan, which credd's SIGHUP after every store
+starts at once.
 
 Files without the prefix belong to other credmons and are never touched. Nothing
 besides `.use` files (and, in primary mode, `pid` and `CREDMON_COMPLETE`) is

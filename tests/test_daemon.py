@@ -149,6 +149,7 @@ def test_parse_args_requires_broker_url_and_defaults(tmp_path: Path) -> None:
     assert args.mode == "primary"
     assert args.interval == 60.0
     assert args.min_remaining == 600.0
+    assert args.max_retry_delay == 3600.0
 
 
 def test_parse_args_rejects_unknown_mode(tmp_path: Path) -> None:

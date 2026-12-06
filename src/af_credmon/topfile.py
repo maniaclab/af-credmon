@@ -8,8 +8,10 @@ this credmon writes and what HTCondor's shadow ships to the job.
 
 from __future__ import annotations
 
+import base64
 import json
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
@@ -69,3 +71,29 @@ def read_top_token(path: Path) -> str:
     if not isinstance(token, str) or not token:
         raise TopFileError(f"{path} has no access_token")
     return token
+
+
+def top_token_expiry(token: str) -> datetime | None:
+    """Return the ``exp`` claim of the JWT *token*, or ``None`` when it cannot be read.
+
+    The signature is not verified: this only spares the broker a top token
+    that has visibly expired. The broker still verifies every token it is
+    sent, and a token whose expiry cannot be read here is sent to it as is.
+    """
+    parts = token.split(".")
+    if len(parts) != 3:  # header.payload.signature
+        return None
+    try:
+        # base64url without padding (RFC 7515 section 2); restore the padding.
+        payload = json.loads(
+            base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4))
+        )
+    except ValueError:
+        return None
+    exp = payload.get("exp") if isinstance(payload, dict) else None
+    if isinstance(exp, bool) or not isinstance(exp, int | float):
+        return None
+    try:
+        return datetime.fromtimestamp(exp, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return None

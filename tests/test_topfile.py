@@ -7,12 +7,20 @@ it with ``refresh=true``.
 
 from __future__ import annotations
 
+import base64
 import json
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import pytest
 
-from af_credmon.topfile import TopCredential, TopFileError, discover, read_top_token
+from af_credmon.topfile import (
+    TopCredential,
+    TopFileError,
+    discover,
+    read_top_token,
+    top_token_expiry,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -106,3 +114,34 @@ def test_malformed_top_file_raises(tmp_path: Path, content: str, reason: str) ->
 
     with pytest.raises(TopFileError, match=reason):
         read_top_token(path)
+
+
+def _segment(obj: object) -> str:
+    return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+
+def test_top_token_expiry_reads_exp_without_verifying() -> None:
+    token = (
+        f"{_segment({'alg': 'ES256'})}.{_segment({'exp': 1791374400})}.not-a-signature"
+    )
+
+    assert top_token_expiry(token) == datetime(2026, 10, 7, 12, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "opaque-token",
+        "a.b",
+        "a.!!!.c",
+        f"a.{_segment(['exp'])}.c",
+        f"a.{_segment({'sub': 'alice'})}.c",
+        f"a.{_segment({'exp': 'tomorrow'})}.c",
+        f"a.{_segment({'exp': True})}.c",
+        f"a.{base64.urlsafe_b64encode(b'not json').decode()}.c",
+        f"a.{_segment({'exp': 10**20})}.c",
+    ],
+)
+def test_top_token_expiry_is_none_when_undecidable(token: str) -> None:
+    """A token that is not a JWT with a numeric exp is left to the broker to judge."""
+    assert top_token_expiry(token) is None
