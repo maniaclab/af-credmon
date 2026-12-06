@@ -8,7 +8,13 @@ from typing import TYPE_CHECKING
 
 from af_credentials.proxy import ProxyNotAvailableError, ProxyRedeemError
 
-from af_credmon.topfile import TopCredential, TopFileError, discover, read_top_token
+from af_credmon.topfile import (
+    TopCredential,
+    TopFileError,
+    discover,
+    read_top_token,
+    top_token_expiry,
+)
 from af_credmon.usefile import remove_use_file, write_use_file
 
 if TYPE_CHECKING:
@@ -29,6 +35,13 @@ _RENEW_REMAINING_FRACTION = 1 / 3
 class _Issued:
     redeemed_at: datetime
     expires_at: datetime
+
+
+@dataclass(frozen=True)
+class _Failed:
+    """A ``.top`` that is not sent to the broker again until credd rewrites it."""
+
+    top_mtime_ns: int | None
 
 
 @dataclass
@@ -54,6 +67,7 @@ class CredentialMonitor:
         self._prefix = prefix
         self._redeemer = redeemer
         self._issued: dict[Path, _Issued] = {}
+        self._failed: dict[Path, _Failed] = {}
 
     async def scan_once(self, *, now: datetime) -> ScanReport:
         """Bring every ``.use`` file up to date; per-credential failures are counted, never raised."""
@@ -87,8 +101,30 @@ class CredentialMonitor:
         if not self._is_due(top, now):
             report.current += 1
             return
+        top_mtime_ns = _mtime_ns(top.top_path)
+        failed = self._failed.get(top.use_path)
+        if failed is not None and failed.top_mtime_ns == top_mtime_ns:
+            report.failed += 1
+            return
+        self._failed.pop(top.use_path, None)
         try:
             token = read_top_token(top.top_path)
+            top_expires_at = top_token_expiry(token)
+            if top_expires_at is not None and top_expires_at <= now:
+                # The broker can only refuse it, and only the storer writes a
+                # new one: wait for credd to rewrite the .top.
+                log.warning(
+                    "%s top token expired for %s (%s), removing .use until credd stores a new one",
+                    top.kind,
+                    top.user,
+                    top_expires_at,
+                )
+                remove_use_file(top.use_path)
+                self._issued.pop(top.use_path, None)
+                self._failed[top.use_path] = _Failed(top_mtime_ns)
+                report.removed += 1
+                report.failed += 1
+                return
             cred = await self._redeemer.redeem(top.kind, token)
             write_use_file(top.use_path, cred.content)
         except ProxyNotAvailableError as exc:
@@ -135,4 +171,13 @@ class CredentialMonitor:
                     log.info("removing %s: its top token is gone", use_path)
                     remove_use_file(use_path)
                     self._issued.pop(use_path, None)
+                    self._failed.pop(use_path, None)
                     report.removed += 1
+
+
+def _mtime_ns(path: Path) -> int | None:
+    """*path*'s mtime, or ``None`` if it cannot be stat'ed (reading it then fails and is reported)."""
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None

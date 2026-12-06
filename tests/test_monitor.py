@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import logging
+import os
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -41,6 +44,20 @@ def _top(cred_dir: Path, user: str, kind: str, token: str) -> Path:
     path = user_dir / f"af_{kind}.top"
     path.write_text(json.dumps({"access_token": token}))
     return path
+
+
+def _jwt(exp: datetime) -> str:
+    """An unsigned JWT carrying only *exp*: enough for the local expiry check."""
+
+    def segment(obj: object) -> str:
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+    return f"{segment({'alg': 'ES256'})}.{segment({'exp': exp.timestamp()})}.sig"
+
+
+def _touch(path: Path, at: datetime) -> None:
+    """Set *path*'s mtime explicitly, as credd's rewrite would, without relying on clock granularity."""
+    os.utime(path, (at.timestamp(), at.timestamp()))
 
 
 @pytest.fixture
@@ -215,3 +232,59 @@ async def test_expired_credential_is_removed_when_top_file_is_unreadable(
 
     assert report.removed == 1
     assert not (tmp_path / "alice" / "af_krb5.use").exists()
+
+
+async def test_expired_top_token_is_not_sent_to_the_broker(
+    tmp_path: Path, redeemer: _FakeRedeemer, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The broker can only answer 401 for it: skip the call, drop the .use
+    so jobs are not handed a dead credential, and say so once."""
+    top = _top(tmp_path, "alice", "krb5", _jwt(T0 + timedelta(hours=1)))
+    monitor = _monitor(tmp_path, redeemer)
+    await monitor.scan_once(now=T0)
+    redeemer.calls.clear()
+
+    with caplog.at_level(logging.WARNING, logger="af_credmon.monitor"):
+        report = await monitor.scan_once(now=T0 + timedelta(hours=2, minutes=30))
+        again = await monitor.scan_once(now=T0 + timedelta(hours=2, minutes=31))
+
+    assert redeemer.calls == []
+    assert not top.with_suffix(".use").exists()
+    assert report.removed == 1
+    assert report.failed == 1
+    assert again.failed == 1
+    assert again.removed == 0
+    expired = [r for r in caplog.records if "top token expired" in r.getMessage()]
+    assert len(expired) == 1
+    assert expired[0].levelno == logging.WARNING
+    assert "eyJ" not in caplog.text
+
+
+async def test_rewritten_top_token_is_redeemed_after_an_expired_one(
+    tmp_path: Path, redeemer: _FakeRedeemer
+) -> None:
+    """credd rewrites the .top on every store, changing its mtime."""
+    top = _top(tmp_path, "alice", "krb5", _jwt(T0 - timedelta(minutes=1)))
+    _touch(top, T0 - timedelta(days=1))
+    monitor = _monitor(tmp_path, redeemer)
+    await monitor.scan_once(now=T0)
+
+    fresh = _jwt(T0 + timedelta(days=1))
+    top.write_text(json.dumps({"access_token": fresh}))
+    _touch(top, T0)
+    report = await monitor.scan_once(now=T0 + timedelta(minutes=1))
+
+    assert report.refreshed == 1
+    assert redeemer.calls == [("krb5", fresh)]
+    assert top.with_suffix(".use").exists()
+
+
+async def test_top_token_whose_expiry_cannot_be_read_is_sent_to_the_broker(
+    tmp_path: Path, redeemer: _FakeRedeemer
+) -> None:
+    _top(tmp_path, "alice", "krb5", "a.not-base64-json.c")
+
+    report = await _monitor(tmp_path, redeemer).scan_once(now=T0)
+
+    assert report.refreshed == 1
+    assert redeemer.calls == [("krb5", "a.not-base64-json.c")]
